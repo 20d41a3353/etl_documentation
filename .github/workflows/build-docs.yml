@@ -1,4 +1,5 @@
-name: Build PySpark Documentation
+name: Deploy PySpark Docs & Auto-Diagrams to GitHub Pages
+
 
 on:
   workflow_dispatch:
@@ -7,12 +8,17 @@ on:
       - main
 
 permissions:
-  contents: write
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "pages"
+  cancel-in-progress: false
 
 jobs:
-  generate-docs:
+  build:
     runs-on: ubuntu-latest
-
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -24,18 +30,440 @@ jobs:
 
       - name: Install dependencies
         run: |
-          pip install pdoc pyspark
+          pip install pdoc pyspark delta-spark confluent-kafka pylint
           if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
 
-      - name: Generate documentation for directory
-        run: |
-          # Replace 'src' with your PySpark folder name (or use '.' for root)
-          pdoc ./src -o ./docs
 
-      - name: Commit and push docs
+      - name: Auto-generate Dependency, Data-Flow, UML & ER Diagrams
+        env:
+          PYTHONPATH: .
         run: |
-          git config --local user.email "github-actions[bot]@://github.com"
-          git config --local user.name "github-actions[bot]"
-          git add docs/
-          git commit -m "Update PySpark documentation" || echo "No doc changes"
-          git push
+          # 1. Generate UML Class & Package Mermaid diagrams via pyreverse
+          pyreverse -o mmd -p ETL_Project ./Scripts ./common || true
+
+          # 2. Scan Scripts & common using Python AST + Regex for Flowcharts, Lineage & ER Diagrams
+          python -c '
+          import ast, re
+          from pathlib import Path
+
+          scripts_dir = Path("Scripts")
+          common_dir = Path("common")
+
+          dep_edges = set()
+          io_edges = set()
+          script_summaries = []
+          er_entities = {}
+          er_relations = set()
+
+          all_py_files = sorted(scripts_dir.glob("*.py")) + sorted(common_dir.glob("*.py"))
+
+          # Scan all files for StructType schemas & CREATE TABLE DDLs to build ER entities
+          for py_file in all_py_files:
+              if py_file.name == "__init__.py":
+                  continue
+              source = py_file.read_text(encoding="utf-8", errors="ignore")
+
+              # Match schema_name = StructType([StructField("col", Type(), ...)])
+              for m in re.finditer(r"([a-zA-Z0-9_]+)\s*=\s*StructType\(\s*\[(.*?)\]\s*\)", source, re.S):
+                  ent_name = m.group(1).upper()
+                  body = m.group(2)
+                  fields = re.findall(r"StructField\(\s*[\"\x27]([^\"\x27]+)[\"\x27]\s*,\s*([a-zA-Z0-9_]+)", body)
+                  if fields:
+                      er_entities.setdefault(ent_name, []).extend(fields)
+
+              # Match CREATE TABLE [IF NOT EXISTS] db.table (col1 type1, col2 type2)
+              for m in re.finditer(r"CREATE\s+(?:EXTERNAL\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?([a-zA-Z0-9_.]+)\s*\((.*?)\)", source, re.I | re.S):
+                  ent_name = re.sub(r"[^a-zA-Z0-9_]", "_", m.group(1)).upper()
+                  cols_raw = m.group(2).split(",")
+                  fields = []
+                  for c in cols_raw:
+                      parts = c.strip().split()
+                      if len(parts) >= 2 and not parts[0].upper() in ("PRIMARY", "FOREIGN", "CONSTRAINT", "USING", "PARTITIONED"):
+                          fields.append((re.sub(r"[^a-zA-Z0-9_]", "", parts[0]), re.sub(r"[^a-zA-Z0-9_]", "", parts[1])))
+                  if fields:
+                      er_entities.setdefault(ent_name, []).extend(fields)
+
+          for py_file in sorted(scripts_dir.glob("*.py")):
+              if py_file.name == "__init__.py":
+                  continue
+              mod_name = py_file.stem
+              source = py_file.read_text(encoding="utf-8", errors="ignore")
+              tree = ast.parse(source)
+
+              # Detect common module imports
+              used_commons = set()
+              for node in ast.walk(tree):
+                  if isinstance(node, ast.ImportFrom) and node.module and node.module.startswith("common"):
+                      parts = node.module.split(".")
+                      target = parts[1] if len(parts) > 1 else "common"
+                      used_commons.add(target)
+                      dep_edges.add(f"    {mod_name}[Scripts/{mod_name}] --> {target}(common/{target})")
+                  elif isinstance(node, ast.Import):
+                      for alias in node.names:
+                          if alias.name.startswith("common"):
+                              parts = alias.name.split(".")
+                              target = parts[1] if len(parts) > 1 else "common"
+                              used_commons.add(target)
+                              dep_edges.add(f"    {mod_name}[Scripts/{mod_name}] --> {target}(common/{target})")
+
+              # Detect Spark read/write tables or paths
+              reads = set(re.findall(r"(?:spark\.table|spark\.read\.[^(]+\(|DeltaTable\.forName\([^,]+,\s*)[\"\x27]([^\"\x27]+)[\"\x27]", source))
+              writes = set(re.findall(r"(?:saveAsTable|insertInto|\.save|\.parquet|\.csv|\.delta)\([\"\x27]([^\"\x27]+)[\"\x27]", source))
+
+              clean_reads = []
+              for r in reads:
+                  clean_r = re.sub(r"[^a-zA-Z0-9_]", "_", r).upper()[:30]
+                  clean_reads.append(clean_r)
+                  io_edges.add(f"    SRC_{clean_r}[(\"{r}\")] -->|Read| {mod_name}[{mod_name}]")
+                  er_entities.setdefault(clean_r, [])
+
+              for w in writes:
+                  clean_w = re.sub(r"[^a-zA-Z0-9_]", "_", w).upper()[:30]
+                  io_edges.add(f"    {mod_name}[{mod_name}] -->|Write| TGT_{clean_w}[(\"{w}\")]")
+                  er_entities.setdefault(clean_w, [])
+                  for cr in clean_reads:
+                      if cr != clean_w:
+                          er_relations.add(f"    {cr} ||--o{{ {clean_w} : \"{mod_name}\"")
+
+              funcs = [n.name for n in tree.body if isinstance(n, ast.FunctionDef)]
+              commons_str = ", ".join(sorted(used_commons)) or "-"
+              funcs_str = ", ".join(funcs) or "Top-level ETL"
+              script_summaries.append(f"| `{py_file.name}` | {commons_str} | {funcs_str} |")
+
+          # Build ER Diagram Mermaid lines
+          er_lines = ["erDiagram"]
+          for ent, cols in sorted(er_entities.items())[:25]:
+              seen = set()
+              unique_cols = []
+              for cname, ctype in cols:
+                  if cname not in seen:
+                      seen.add(cname)
+                      unique_cols.append((cname, ctype))
+              if unique_cols:
+                  er_lines.append(f"    {ent} {{")
+                  for cname, ctype in unique_cols[:15]:
+                      er_lines.append(f"        {ctype} {cname}")
+                  er_lines.append("    }")
+              else:
+                  er_lines.append(f"    {ent}")
+
+          if er_relations:
+              er_lines.extend(sorted(er_relations)[:30])
+          elif len(er_entities) == 0:
+              er_lines.extend([
+                  "    SOURCE_TABLE ||--o{ TARGET_DELTA_TABLE : transforms",
+                  "    SOURCE_TABLE {",
+                  "        string id",
+                  "        date etl_date",
+                  "    }",
+                  "    TARGET_DELTA_TABLE {",
+                  "        string id",
+                  "        double amount",
+                  "    }"
+              ])
+
+          uml_classes = Path("classes_ETL_Project.mmd").read_text(encoding="utf-8") if Path("classes_ETL_Project.mmd").exists() else ""
+
+          doc_lines = [
+              "\"\"\"",
+              "# ETL Pipeline Technical Documentation & Auto-Generated Diagrams",
+              "",
+              "## 1. Script Inventory",
+              "| Script | Common Modules Used | Functions |",
+              "| :--- | :--- | :--- |",
+              *script_summaries,
+              "",
+              "## 2. Script -> Common Dependency Flowchart",
+              "```mermaid",
+              "flowchart LR",
+              *(sorted(dep_edges) or ["    Scripts --> common"]),
+              "```",
+              "",
+              "## 3. Data Lineage (Spark Read / Write Flow)",
+              "```mermaid",
+              "flowchart LR",
+              *(sorted(io_edges) or ["    Source[(Data Source)] --> ETL[PySpark Scripts] --> Target[(Data Lake)]"]),
+              "```",
+              "",
+              "## 4. Entity-Relationship (ER) Diagram",
+              "```mermaid",
+              *er_lines,
+              "```",
+          ]
+
+          if uml_classes.strip():
+              doc_lines += [
+                  "",
+                  "## 5. UML Class Diagram",
+                  "```mermaid",
+                  uml_classes.strip(),
+                  "```",
+              ]
+
+          doc_lines.append("\"\"\"")
+          existing = (scripts_dir / "__init__.py").read_text(encoding="utf-8") if (scripts_dir / "__init__.py").exists() else ""
+          (scripts_dir / "__init__.py").write_text("\n".join(doc_lines) + "\n" + existing, encoding="utf-8")
+          '
+
+
+      - name: Build HTML documentation
+        env:
+          PYTHONPATH: .
+        run: |
+          python -c "
+          from unittest.mock import MagicMock
+          import pyspark, pyspark.sql, datetime, os, sys, builtins, py4j.java_gateway
+
+          class DateAndInt(datetime.date):
+              def __int__(self):
+                  return 1
+
+          sample_val = DateAndInt(2026, 1, 1)
+
+          class FakeRow(list):
+              def __getitem__(self, key):
+                  if isinstance(key, str):
+                      return sample_val
+                  return super().__getitem__(key)
+              def __getattr__(self, name):
+                  return sample_val
+
+          fake_row = FakeRow([sample_val])
+
+          class SmartSparkMock(MagicMock):
+              def _get_child_mock(self, **kw):
+                  m = super()._get_child_mock(**kw)
+                  name = kw.get('name', '')
+                  if name == 'collect':
+                      m.return_value = [fake_row]
+                  elif name in ('first', 'head'):
+                      m.return_value = fake_row
+                  return m
+
+          pyspark.sql.SparkSession.builder = SmartSparkMock()
+          pyspark.SparkContext._active_spark_context = SmartSparkMock()
+          pyspark.SparkContext._jvm = SmartSparkMock()
+          py4j.java_gateway.java_import = MagicMock()
+
+          class FakeDateTime(datetime.datetime):
+              @classmethod
+              def strptime(cls, date_string, format):
+                  return datetime.datetime(2026, 1, 1)
+          datetime.datetime = FakeDateTime
+
+          orig_makedirs = os.makedirs
+          def safe_makedirs(name, *args, **kwargs):
+              if str(name).startswith('/app'):
+                  return
+              return orig_makedirs(name, *args, **kwargs)
+          os.makedirs = safe_makedirs
+
+          orig_open = builtins.open
+          def safe_open(file, mode='r', *args, **kwargs):
+              if str(file).startswith('/app') and any(m in mode for m in ('w', 'a', 'x')):
+                  return MagicMock()
+              return orig_open(file, mode, *args, **kwargs)
+          builtins.open = safe_open
+
+          import pdoc.__main__, argparse
+          orig_parse = argparse.ArgumentParser.parse_args
+          def custom_parse(self, args=None, namespace=None):
+              res = orig_parse(self, args, namespace)
+              sys.argv = ['script.py', '1', '2026-01-01', '1', '1', '1', '1']
+              sys.exit = MagicMock()
+              builtins.exit = MagicMock()
+              builtins.quit = MagicMock()
+              return res
+          argparse.ArgumentParser.parse_args = custom_parse
+
+          pdoc.__main__.cli()
+          " ./Scripts ./common -o ./_site
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: ./_site
+
+  deploy:
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
+
+
+
+# name: Deploy PySpark Docs to GitHub Pages
+
+# on:
+#   workflow_dispatch:
+#   push:
+#     branches:
+#       - main
+
+# permissions:
+#   contents: read
+#   pages: write
+#   id-token: write
+
+# concurrency:
+#   group: "pages"
+#   cancel-in-progress: false
+
+# jobs:
+#   build:
+#     runs-on: ubuntu-latest
+#     steps:
+#       - name: Checkout repository
+#         uses: actions/checkout@v4
+
+#       - name: Set up Python
+#         uses: actions/setup-python@v5
+#         with:
+#           python-version: "3.11"
+
+#       - name: Install dependencies
+#         run: |
+#           pip install pdoc pyspark delta-spark
+#           if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
+          
+#       - name: Install dependencies
+#         run: |
+#           pip install pdoc pyspark delta-spark confluent-kafka
+#           if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+#       - name: Build HTML documentation
+#         env:
+#           PYTHONPATH: .
+#         run: |
+#           python -c "
+#           from unittest.mock import MagicMock
+#           import pyspark, pyspark.sql, datetime, os, sys, builtins, py4j.java_gateway
+
+#           # 1. Hybrid Date+Int object & FakeRow (supports both row[0] and row['COL_NAME'])
+#           class DateAndInt(datetime.date):
+#               def __int__(self):
+#                   return 1
+
+#           sample_val = DateAndInt(2026, 1, 1)
+
+#           class FakeRow(list):
+#               def __getitem__(self, key):
+#                   if isinstance(key, str):
+#                       return sample_val
+#                   return super().__getitem__(key)
+#               def __getattr__(self, name):
+#                   return sample_val
+
+#           fake_row = FakeRow([sample_val])
+
+#           class SmartSparkMock(MagicMock):
+#               def _get_child_mock(self, **kw):
+#                   m = super()._get_child_mock(**kw)
+#                   name = kw.get('name', '')
+#                   if name == 'collect':
+#                       m.return_value = [fake_row]
+#                   elif name in ('first', 'head'):
+#                       m.return_value = fake_row
+#                   return m
+
+#           pyspark.sql.SparkSession.builder = SmartSparkMock()
+#           pyspark.SparkContext._active_spark_context = SmartSparkMock()
+#           pyspark.SparkContext._jvm = SmartSparkMock()
+#           py4j.java_gateway.java_import = MagicMock()
+
+#           # 2. datetime.strptime mock
+#           class FakeDateTime(datetime.datetime):
+#               @classmethod
+#               def strptime(cls, date_string, format):
+#                   return datetime.datetime(2026, 1, 1)
+#           datetime.datetime = FakeDateTime
+
+#           # 3. /app folder creation & log file writing mock
+#           orig_makedirs = os.makedirs
+#           def safe_makedirs(name, *args, **kwargs):
+#               if str(name).startswith('/app'):
+#                   return
+#               return orig_makedirs(name, *args, **kwargs)
+#           os.makedirs = safe_makedirs
+
+#           orig_open = builtins.open
+#           def safe_open(file, mode='r', *args, **kwargs):
+#               if str(file).startswith('/app') and any(m in mode for m in ('w', 'a', 'x')):
+#                   return MagicMock()
+#               return orig_open(file, mode, *args, **kwargs)
+#           builtins.open = safe_open
+
+#           # 4. Script sys.argv, sys.exit & exit() mock
+#           import pdoc.__main__, argparse
+#           orig_parse = argparse.ArgumentParser.parse_args
+#           def custom_parse(self, args=None, namespace=None):
+#               res = orig_parse(self, args, namespace)
+#               sys.argv = ['script.py', '1', '2026-01-01', '1', '1', '1', '1']
+#               sys.exit = MagicMock()
+#               builtins.exit = MagicMock()
+#               builtins.quit = MagicMock()
+#               return res
+#           argparse.ArgumentParser.parse_args = custom_parse
+
+#           pdoc.__main__.cli()
+#           " ./Scripts ./common -o ./_site
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+#       - name: Upload Pages artifact
+#         uses: actions/upload-pages-artifact@v3
+#         with:
+#           path: ./_site
+
+#   deploy:
+#     environment:
+#       name: github-pages
+#       url: ${{ steps.deployment.outputs.page_url }}
+#     runs-on: ubuntu-latest
+#     needs: build
+#     steps:
+#       - name: Deploy to GitHub Pages
+#         id: deployment
+#         uses: actions/deploy-pages@v4
