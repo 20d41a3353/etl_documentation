@@ -1,0 +1,68 @@
+---
+references:
+  - "File: /app/Scripts/GLIF_data_transfer.py"
+  - "File: /app/common/logger.py"
+  - "File: /app/common/properties.py"
+  - "File: /app/common/dateUtil.py"
+  - "File: /app/common/fileUtil.py"
+  - "File: /app/common/processRun.py"
+  - "File: /app/common/pattern.py"
+  - "File: /app/common/createSpark.py"
+  - "File: /app/common/check_monthend.py"
+  - "File: /app/common/batch_journal_id.py"
+  - "File: /app/common/constants.py"
+  - "File: /app/common/Precheck.py"
+  - "File: /app/common/log_etl_modified.py"
+  - "File: /app/common/PPF_FCNB.py"
+  - "File: /app/common/read_write_oracle.py"
+  - "File: /app/common/provision.py"
+  - "File: /app/common/sql_deletion.py"
+generationTime: 2026-12-07T04:15:11.058Z
+---
+flowchart TD
+    A(["Start: GLIF data transfer"]) --> B["Create Spark session; load ETL date and next-day posting date"]
+    B --> C["Fetch batch and journal IDs; read interest-capitalisation settings"]
+    C --> D{"Is today the configured interest-capitalisation day and period?"}
+    D -->|Yes| E["Enable interest capitalisation"]
+    D -->|No| F["Skip interest capitalisation"]
+    E --> G["Load run IDs, paths, tables, logger, and ETL stage"]
+    F --> G
+
+    G --> H{"Is this a rerun?"}
+    H -->|Yes| I["Delete next-day balance and interest transactions from Oracle"]
+    H -->|No| J["Read closing balance from Delta"]
+    I -->|Success| J
+    I -.->|Failure| ERR["Log failure; stop Spark and exit"]
+
+    J --> K{"Did Delta read succeed?"}
+    K -->|Yes| M["Cache closing balance"]
+    K -->|No| L["Fall back to Oracle GL balance"]
+    L -->|Success| M
+    L -.->|Failure| ERR
+
+    M --> N{"Is today year-end?"}
+    N -->|No| O["Create next-day opening balance; apply interest-capitalisation postings if enabled"]
+    O --> P{"Is today the day before month-end?"}
+    P -->|Yes| Q["Generate reverse provisions; write reversal transactions and merge their balances"]
+    P -->|No| R["Continue with opening balance"]
+    Q --> R
+
+    N -->|Yes| S["Check active financial-year configuration"]
+    S --> T{"Is a financial year active?"}
+    T -->|Yes| U["Build year-end opening balance using CGL, branch, memo, and circle rules"]
+    T -->|No| V["Log skipped year-end processing; opening balance is not built"]
+    V -.->|Later write may fail| ERR
+
+    R --> W["Write next-day opening balance to Delta"]
+    U --> W
+    W --> X["Append opening balance to Oracle GL_BALANCE"]
+    X --> Y{"Is today year-end?"}
+    Y -->|Yes| Z["Overwrite GL_BALANCE_YEAR_END"]
+    Y -->|No| AA["Skip year-end balance table"]
+    Z --> AB["Update FINCORE_DATE to next day"]
+    AA --> AB
+    AB --> AC(["Log completion; stop Spark and exit successfully"])
+
+    X -.->|Write failure| ERR
+    W -.->|Write failure| ERR
+    AB -.->|Date update failure| ERR
