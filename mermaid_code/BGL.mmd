@@ -1,0 +1,46 @@
+---
+references:
+  - "File: /app/Scripts/BGL_pipeline.py"
+generationTime: 2026-12-06T11:01:24.312Z
+---
+flowchart TD
+    A["Start: main(args)"] --> B["Create Spark session and load ETL date, process ID, and run ID"]
+    B --> C[["get_last_processed_date(spark): read BGL_FILE_TRACKER"]]
+    C --> D{"Previous processed date exists and ETL date is not later?"}
+    D -->|Yes| E["Raise date validation error"]
+    D -->|No| F["Set processing date range"]
+    F --> G["Generate each date from start date through ETL date"]
+    G --> H{"More dates to process?"}
+    H -->|No| Z["Stop Spark session"]
+    H -->|Yes| I["Find BGL file paths for current date"]
+    I --> J{"Any paths missing?"}
+    J -->|Yes| K["Check Oracle for existing FILE NOT PRESENT record"]
+    K --> L{"Record already exists?"}
+    L -->|No| M[("Insert FILE NOT PRESENT tracker record")]
+    L -->|Yes| N["Skip duplicate tracker record"]
+    M --> G
+    N --> G
+
+    J -->|No| O["Read file and derive file name, type, and date"]
+    O --> P["Parse pipe-delimited rows and count records"]
+    P --> Q[("Overwrite parsed data in Delta")]
+    Q --> R["Aggregate summary by CGL, currency, product, type, and date"]
+    R --> S[("Overwrite summary data in Delta")]
+    S --> T["Check for a prior FILE NOT PRESENT tracker record"]
+    T --> U{"Prior not-found record exists?"}
+    U -->|Yes| V[("Update tracker record to PROCESSED")]
+    U -->|No| W[("Insert PROCESSED tracker record")]
+    V --> X["Log date processing success"]
+    W --> X
+    X --> G
+
+    O -.->|File processing error| Y[("Write FAILED tracker record")]
+    P -.->|File processing error| Y
+    Y --> G
+    R -.->|Summary error: stop execution| Z
+    S -.->|Summary error: stop execution| Z
+    T -.->|Tracker error: stop execution| Z
+    V -.->|Tracker error: stop execution| Z
+    W -.->|Tracker error: stop execution| Z
+    E --> AA["Log pipeline failure and re-raise"]
+    AA --> Z

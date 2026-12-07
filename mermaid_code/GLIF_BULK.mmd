@@ -1,0 +1,35 @@
+---
+references:
+  - "File: /app/Scripts/GLIF_BULK.py"
+generationTime: 2026-12-06T11:09:18.276Z
+---
+flowchart TD
+    A["Script entry point"] --> B["Create Spark session and generate ETL dates"]
+    B --> C{"More dates to process?"}
+    C -->|Yes| D["Call main for the current date"]
+    C -->|No| Z["Stop"]
+    D --> E["Initialize date paths, run ID, logger, and Spark session"]
+    E --> F[("Read Oracle control-file records")]
+    F --> G{"Any control files found?"}
+    G -->|No| X["Log missing control files and exit"]
+    G -->|Yes| H["Group filenames and build HDFS paths"]
+    H --> I{"Are all HDFS paths found?"}
+    I -->|No| X
+    I -->|Yes| J["Read text files and count rows by file"]
+    J --> K["Compare counts and update Oracle control-file records"]
+    K --> L[("Read GLIF field parameters")]
+    L --> M["Extract configured fields; parse dates and signed amounts"]
+    M --> N[("Overwrite transformed records in Delta")]
+    N --> O["Write summary manifest with missing paths and row differences"]
+    O --> P{"Any missing paths or count mismatches?"}
+    P -->|Yes| X
+    P -->|No| Q["Log successful completion and stop Spark"]
+    Q --> Z
+
+    F -.->|Caught error| H
+    J -.->|Caught error| K
+    K -.->|Caught error| L
+    L -.->|Caught error| M
+    M -.->|Caught error| N
+    N -.->|Caught error| O
+    O -.->|Caught error| X

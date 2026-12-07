@@ -1,0 +1,45 @@
+---
+references:
+  - "File: /app/Scripts/Difference.py"
+generationTime: 2026-12-06T11:03:38.321Z
+---
+flowchart TD
+    A["Start: main(args)"] --> B["Initialize Spark, dates, paths, tables, run ID, and ETL logging"]
+    B --> C{"Is run ID greater than 1?"}
+    C -->|Yes| D["Delete current-date rows from Oracle DIFFERENCE"]
+    D -->|Success| E["Delete current-date rows from Delta"]
+    D -->|Failure| X["Stop Spark and exit with error"]
+    E -->|Success| F["Read GL balance from Delta"]
+    E -->|Failure| X
+    C -->|No| F
+
+    F --> G{"Did GL Delta read succeed?"}
+    G -->|Yes| I["Read CBS balance from Delta"]
+    G -->|No| H["Read GL balance from Oracle"]
+    H -->|Success| I
+    H -->|Failure| X
+
+    I --> J{"Did CBS Delta read succeed?"}
+    J -->|Yes| M["Union GL and CBS; aggregate by GLCC and calculate differences"]
+    J -->|No| K["Read CBS balance from Oracle"]
+    K -->|Success| M
+    K -->|Failure| X
+
+    M --> N["Read prior differences from Delta"]
+    N --> O{"Did prior-difference Delta read succeed?"}
+    O -->|Yes| Q["Join current and prior differences; classify changes and set first error date"]
+    O -->|No| P["Try Oracle prior-difference read; use empty data if it fails"]
+    P --> Q
+
+    Q --> R["Split GLCC fields and assign HEAD using classification rules"]
+    R --> S["Read CGL master and keep rows with valid CGL"]
+    S --> T["Write validated results to Oracle DIFFERENCE"]
+    T --> U["Write difference amounts and dates to Delta"]
+    U -->|Success| V["Build summary JSON and log pipeline completion"]
+    U -->|Failure| X
+    V --> W["Run suspense report; log and ignore report errors"]
+    W --> Y["Unpersist DataFrames, stop Spark, and exit successfully"]
+
+    B -.->|Unhandled error| X
+    S -.->|CGL lookup or validation error| X
+    T -.->|Oracle write error: log and stop Spark, then continue| U

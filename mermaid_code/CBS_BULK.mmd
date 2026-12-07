@@ -1,0 +1,42 @@
+---
+references:
+  - "File: /app/Scripts/CBS_BULK.py"
+generationTime: 2026-12-06T10:45:19.433Z
+---
+flowchart TD
+    A["Start"] --> B["Create Spark session and load configuration"]
+    B --> C["Build ETL date list and process run ID"]
+    C --> D{"More ETL dates?"}
+    D -->|Yes| E["Submit main(type) jobs in parallel for each file type"]
+    E --> F["Collect completed futures"]
+    F --> G{"Did a job fail?"}
+    G -->|Yes| X["Stop Spark and exit with error"]
+    G -->|No| D
+    D -->|No| Y["Stop Spark and exit successfully"]
+
+    E --> H["main(type): derive input and output paths; log start"]
+    H --> I["Read Oracle control-file records"]
+    I --> J{"Any control files found?"}
+    J -->|No| X
+    J -->|Yes| K["Group filenames by stream and build HDFS paths"]
+    K --> L["Validate paths with read_patterns"]
+    L --> M{"Any paths missing?"}
+    M -->|Yes| X
+    M -->|No| N["Read text files and attach FILE_NAME"]
+    N --> O["Load column parameters and extract configured fields"]
+    O --> P["Parse financial amounts; apply type-specific transformations"]
+    P --> Q["Add transaction date and write Delta output"]
+    Q --> R["Read Delta output and compare row counts by file"]
+    R --> S["Update Oracle count and status for matching files"]
+    S --> T["Write summary manifest with missing paths and row differences"]
+    T --> U{"Any row-count mismatch or missing path?"}
+    U -->|Yes| X
+    U -->|No| V["Log pipeline success"]
+
+    H -.->|Unhandled error| X
+    N -.->|Unhandled error| X
+    O -.->|Unhandled error| X
+    P -.->|Unhandled error| X
+    Q -.->|Unhandled error| X
+    R -.->|Unhandled error| X
+    T -.->|Unhandled error| X

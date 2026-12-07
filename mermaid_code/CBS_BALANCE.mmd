@@ -1,0 +1,33 @@
+---
+references:
+  - "File: /app/Scripts/CBS_Balance.py"
+generationTime: 2026-12-06T10:56:46.422Z
+---
+flowchart TD
+    A["Start script"] --> B["Initialize Spark, ETL date, paths, Oracle settings, and run ID"]
+    B --> C{"Can create or find balance Delta directory?"}
+    C -->|No| X["Stop Spark and exit"]
+    C -->|Yes| D{"Is run ID greater than 1?"}
+    D -->|Yes| E["Delete current-date rows from Oracle"]
+    E --> F["Delete current-date rows from balance Delta"]
+    D -->|No| G["Call main"]
+    F --> G
+
+    G --> H["Create Spark session and log job start"]
+    H --> I["Read INVTOGL, BORTOGL, GLCCGEN, GLCCCTA, and GLCCINV in parallel"]
+    I --> J{"Did parallel loading succeed?"}
+    J -->|No| Y["Log error and re-raise"]
+    J -->|Yes| K["Union source data and aggregate balances by GLCC"]
+    K --> L["Add transaction count, closing balance, and balance date"]
+    L --> M["Append aggregated results to balance Delta"]
+    M --> N{"Did Delta write succeed?"}
+    N -->|No| X
+    N -->|Yes| O["Write success manifest to HDFS"]
+    O --> P["Map GLCC into CGL, currency, and branch code"]
+    P --> Q["Append mapped results to Oracle CBS_BALANCE"]
+    Q --> R{"Did Oracle write succeed?"}
+    R -->|No| S["Log error and stop Spark"]
+    R -->|Yes| T["Stop Spark successfully"]
+
+    I -.->|GLCCINV read error returns empty data| K
+    O -.->|Manifest error is logged; processing continues| P

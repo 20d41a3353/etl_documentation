@@ -1,0 +1,93 @@
+---
+references:
+  - "File: /app/Scripts/GLIF_Balance.py"
+  - "File: /app/common/logger.py"
+  - "File: /app/common/properties.py"
+  - "File: /app/common/dateUtil.py"
+  - "File: /app/common/fileUtil.py"
+  - "File: /app/common/processRun.py"
+  - "File: /app/common/pattern.py"
+  - "File: /app/common/createSpark.py"
+  - "File: /app/common/check_monthend.py"
+  - "File: /app/common/batch_journal_id.py"
+  - "File: /app/common/constants.py"
+  - "File: /app/common/Precheck.py"
+  - "File: /app/common/log_etl_modified.py"
+  - "File: /app/common/PPF_FCNB.py"
+  - "File: /app/common/read_write_oracle.py"
+  - "File: /app/common/provision.py"
+  - "File: /app/common/sql_deletion.py"
+generationTime: 2026-12-06T11:22:52.078Z
+---
+flowchart TD
+    A(["Start: GLIF_Balance.main"]) --> B["Load HDFS and Spark configuration"]
+    B --> C["Get ETL date, process ID, run ID, process-run ID, and logger"]
+    C --> D["Read FCNB mappings and fetch batch ID"]
+    D --> E{"Did batch ID retrieval succeed?"}
+    E -->|No| ERR["Log or raise error; stop Spark and exit"]
+    E -->|Yes| F["Resolve GLIF Delta paths and Oracle table names"]
+
+    F --> G{"Is this a rerun: RUN_ID > 1?"}
+    G -->|Yes| H["Delete date-specific Oracle balance, transaction, and invalid rows"]
+    H --> I["Delete date-specific GLIF Delta balance"]
+    I --> J["Read parsed GLIF transactions from Delta"]
+    G -->|No| J
+    H -.->|Deletion failure| ERR
+    I -.->|Deletion failure| ERR
+
+    J --> K["Read month-end file patterns and exclude provision files"]
+    K --> L["Build GLCC; split amounts into credits and debits; aggregate"]
+    L --> M{"Is this month-end?"}
+    M -->|Yes| N[["Process provision files and add provision transactions"]]
+    M -->|No| O["Validate branch, currency, and CGL"]
+    N --> O
+
+    O --> P["Route invalid branches and currencies to invalid records"]
+    O --> Q["Map invalid CGLs to fallback values; aggregate transactions"]
+    Q --> R["Create balancing entries for non-zero net amounts"]
+    R --> S[["Generate PPF postings"]]
+    S --> T["Add PPF postings and assign journal ID"]
+    T --> U{"Is RUN_ID greater than zero?"}
+    U -->|Yes| V["Read journal entries; include J, or J/R/S on reruns; aggregate"]
+    U -->|No| W["Continue without journal entries"]
+    V --> X["Calculate transaction balances"]
+    W --> X
+
+    X --> Y{"Is this fiscal year start?"}
+    Y -->|Yes| Z["Read opening balance from GL_BALANCE_YEAR_END"]
+    Y -->|No| AA{"Is RUN_ID equal to 1?"}
+    AA -->|Yes| AB["Read today's balance from Delta; fall back to Oracle"]
+    AA -->|No| AC["Read yesterday's balance from Delta; fall back to Oracle"]
+    Z --> AD["Combine transaction and opening balances; aggregate by GLCC"]
+    AB --> AD
+    AC --> AD
+
+    AD --> AE{"Is this month-end?"}
+    AE -->|Yes| AF[["Generate FCNB month-end postings"]]
+    AE -->|No| AG["Convert balances to INR using currency rates"]
+    AF --> AH["Add FCNB postings to balance output"]
+    AH --> AG
+
+    AG --> AI["Write success manifest to HDFS"]
+    AI --> AJ["Write balances, transactions, and invalid records to Oracle"]
+    AJ --> AK{"Did Oracle writes succeed?"}
+    AK -->|No| ERR
+    AK -->|Yes| AL{"Is RUN_ID equal to 1?"}
+    AL -->|Yes| AM["Overwrite date-partitioned GLIF Delta balance"]
+    AL -->|No| AN["Append GLIF Delta balance"]
+    AM --> AO["Log pipeline completion"]
+    AN --> AO
+    AO --> AP{"Is this month-end?"}
+    AP -->|Yes| AQ[["Generate trickle-feed reports and files"]]
+    AP -->|No| AR(["Stop Spark and exit successfully"])
+    AQ --> AR
+
+    B -.->|Shared setup| BA[["createSpark.py: configure Spark and Delta"]]
+    C -.->|ETL date and run IDs| BB[["dateUtil.py and processRun.py: read dates and IDs from Oracle"]]
+    F -.->|Paths and table names| BC[["fileUtil.py: resolve HDFS paths and Oracle tables"]]
+    D -.->|Batch and journal IDs| BD[["batch_journal_id.py: read IDs from Oracle"]]
+    K -.->|Pattern matching| BE[["provision.py: select month-end provision files"]]
+    AJ -.->|JDBC reads and writes| BF[["read_write_oracle.py: Oracle data access"]]
+    AO -.->|Stage status events| BG[["log_etl_modified.py: write stage records and send Kafka events"]]
+    C -.->|Logging| BH[["logger.py: configure file and console logging"]]
+    B -.->|Environment settings| BI[["properties.py: provide HDFS, Oracle, and Kafka settings"]]
